@@ -51,6 +51,16 @@ jobs:
           echo "Cloning ImmortalWrt branch: ${BRANCH}"
           git clone --depth=1 --branch "${BRANCH}" https://github.com/immortalwrt/immortalwrt.git immortalwrt
 
+      - name: Cache downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            immortalwrt/dl
+            immortalwrt/.ccache
+          key: c312b-2305-cache-${{ hashFiles('config/**') }}
+          restore-keys: |
+            c312b-2305-cache-
+
       - name: Update and install feeds
         working-directory: immortalwrt
         run: |
@@ -68,6 +78,7 @@ jobs:
           make defconfig
           for sym in \
             CONFIG_TARGET_ramips_mt7620_DEVICE_hiwifi_r33=y \
+            CONFIG_PACKAGE_luci-ssl-openssl=y \
             CONFIG_PACKAGE_luci-app-passwall=y \
             CONFIG_PACKAGE_sing-box=y \
             CONFIG_PACKAGE_v2ray-geoip=y \
@@ -78,7 +89,11 @@ jobs:
               exit 1
             fi
           done
-          echo "All required config symbols verified."
+          if grep -q "^CONFIG_PACKAGE_libustream-mbedtls=y$" .config; then
+            echo "ERROR: Conflicting package CONFIG_PACKAGE_libustream-mbedtls=y is enabled!"
+            exit 1
+          fi
+          echo "All required config symbols verified (no libustream-mbedtls conflict)."
 
       - name: Download package sources
         working-directory: immortalwrt
