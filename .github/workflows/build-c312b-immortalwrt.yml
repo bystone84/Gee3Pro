@@ -1,0 +1,142 @@
+name: Build ImmortalWrt 23.05 for HiWiFi 3 Pro (C312B / R33)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      immortalwrt_branch:
+        description: "ImmortalWrt source branch"
+        required: false
+        default: "openwrt-23.05"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache cmake cpio curl \
+            device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
+            xmlto xxd zlib1g-dev
+
+      - name: Clone ImmortalWrt source
+        run: |
+          BRANCH="${{ inputs.immortalwrt_branch || 'openwrt-23.05' }}"
+          echo "Cloning ImmortalWrt branch: ${BRANCH}"
+          git clone --depth=1 --branch "${BRANCH}" https://github.com/immortalwrt/immortalwrt.git immortalwrt
+
+      - name: Update and install feeds
+        working-directory: immortalwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply HiWiFi C312B (R33) hardware patches
+        working-directory: immortalwrt
+        run: python3 ../scripts/apply_c312b_patch.py .
+
+      - name: Configure and verify build config
+        working-directory: immortalwrt
+        run: |
+          cp ../config/c312b-passwall-singbox.config .config
+          make defconfig
+          for sym in \
+            CONFIG_TARGET_ramips_mt7620_DEVICE_hiwifi_r33=y \
+            CONFIG_PACKAGE_luci-app-passwall=y \
+            CONFIG_PACKAGE_sing-box=y \
+            CONFIG_PACKAGE_v2ray-geoip=y \
+            CONFIG_PACKAGE_v2ray-geosite=y \
+            CONFIG_PACKAGE_geoview=y; do
+            if ! grep -q "^${sym}$" .config; then
+              echo "ERROR: Missing required config symbol: ${sym}"
+              exit 1
+            fi
+          done
+          echo "All required config symbols verified."
+
+      - name: Download package sources
+        working-directory: immortalwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: immortalwrt
+        run: |
+          echo "Building with $(nproc) threads..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify images and generate checksums
+        id: verify
+        working-directory: immortalwrt
+        run: |
+          IMG_DIR="bin/targets/ramips/mt7620"
+          ls -lh "${IMG_DIR}"
+          FACTORY=$(find "${IMG_DIR}" -maxdepth 1 -name "*hiwifi_r33*factory.bin" | head -n 1)
+          SYSUPG=$(find "${IMG_DIR}" -maxdepth 1 -name "*hiwifi_r33*sysupgrade.bin" | head -n 1)
+          if [ -z "${FACTORY}" ] || [ -z "${SYSUPG}" ]; then
+            echo "ERROR: Expected factory.bin or sysupgrade.bin not found!"
+            exit 1
+          fi
+          FACTORY_SIZE=$(stat -c%s "${FACTORY}")
+          MAX_SIZE=33554432
+          echo "factory.bin: ${FACTORY} (${FACTORY_SIZE} bytes)"
+          echo "sysupgrade.bin: ${SYSUPG} ($(stat -c%s "${SYSUPG}") bytes)"
+          if [ "${FACTORY_SIZE}" -gt "${MAX_SIZE}" ]; then
+            echo "ERROR: factory.bin exceeds 32MB stock firmware partition (${FACTORY_SIZE} > ${MAX_SIZE})!"
+            exit 1
+          fi
+          mkdir -p ../dist
+          cp -f "${FACTORY}" "${SYSUPG}" ../dist/
+          (cd ../dist && sha256sum *.bin > sha256sums.txt && cat sha256sums.txt)
+          echo "tag=c312b-immortalwrt-23.05-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: c312b-immortalwrt-23.05-passwall-singbox
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: "HiWiFi 3 Pro (C312B) ImmortalWrt 23.05 + PassWall (sing-box) #${{ github.run_number }}"
+          body: |
+            - Base: ImmortalWrt `${{ inputs.immortalwrt_branch || 'openwrt-23.05' }}` (Linux 5.15 LTS)
+            - Target: `ramips/mt7620` — `hiwifi,r33` (HiWiFi 3 Pro / C312B)
+            - Included: LuCI (中文) + PassWall + `sing-box` + `chinadns-ng` + `v2ray-geodata` + `geoview`
+            - Stock first-flash command (after backing up all MTD partitions):
+              ```sh
+              mtd erase firmware_backup
+              mtd -r write immortalwrt-ramips-mt7620-hiwifi_r33-squashfs-factory.bin firmware
+              ```
+          files: dist/*
